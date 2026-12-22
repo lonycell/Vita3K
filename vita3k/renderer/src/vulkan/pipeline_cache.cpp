@@ -44,7 +44,7 @@ constexpr size_t record_pipeline_len = offsetof(GxmRecordState, vertex_streams);
 // structure containing everything needed to compile a pipeline
 struct CompileRequest {
     // iterator to the pipeline location
-    vk::Pipeline *pipeline;
+    std::atomic<vk::Pipeline> *pipeline;
 
     // this is everything we need to compile the shader on another thread (as the original data will change)
     SceGxmPrimitiveType type;
@@ -246,6 +246,7 @@ void PipelineCache::init(bool support_rasterized_order_access) {
 }
 
 void PipelineCache::set_async_compilation(bool enable) {
+    const std::lock_guard lock(compile_queue_mutex);
     if (enable == use_async_compilation)
         return;
 
@@ -263,9 +264,9 @@ void PipelineCache::set_async_compilation(bool enable) {
     } else {
         LOG_INFO("Asynchronous pipeline compilation is now disabled");
 
+        // Keep shutdown messages behind all outstanding jobs in the same producer queue.
         for (size_t i = 0; i < worker_threads.size(); i++)
-            // if a thread receives nullptr, it exits
-            pipeline_compile_queue.enqueue(nullptr);
+            pipeline_compile_queue.enqueue(pipeline_compile_queue_token, nullptr);
 
         for (auto &thread : worker_threads) {
             if (thread.joinable())
@@ -379,7 +380,7 @@ void PipelineCache::cleanup() {
         set_async_compilation(false);
 
     for (auto &[hash, pipeline] : pipelines)
-        state.device.destroy(pipeline);
+        state.device.destroy(pipeline.load());
     pipelines.clear();
 
     {
@@ -472,15 +473,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
         // look if it is in the cache
         std::unique_lock<std::mutex> lock(shaders_mutex);
         shader_module = &shaders.insert({ hash, nullptr }).first->second;
-        if (*shader_module == shader_compiling) {
-            // another thread is compiling the same exact shader at the same time
-            // it's no use re-compiling it, so just wait for the other thread being done
-            lock.unlock();
-
-            // we shouldn't need atomics and the compiler shouldn't be able to optimize this
-            while (*shader_module == shader_compiling)
-                std::this_thread::yield();
-        }
+        shader_ready.wait(lock, [&] { return *shader_module != shader_compiling; });
 
         if (*shader_module == nullptr)
             // now mark the shader as compiling so that other threads accessing it won't try to compile it a second time
@@ -513,9 +506,10 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
         .pCode = source.data()
     };
 
-    *shader_module = state.device.createShaderModule(shader_info);
+    const auto module = state.device.createShaderModule(shader_info);
     {
         std::lock_guard<std::mutex> guard(shaders_mutex);
+        *shader_module = module;
         // Save shader cache hashes
         // vertex and fragment shaders are not linked together so no need to associate them
         Sha256Hash empty_hash{};
@@ -525,6 +519,7 @@ vk::PipelineShaderStageCreateInfo PipelineCache::retrieve_shader(const SceGxmPro
             state.shaders_cache_hashs.push_back({ empty_hash, hash });
         }
     }
+    shader_ready.notify_all();
 
     vk::PipelineShaderStageCreateInfo shader_stage_info{
         .stage = is_vertex ? vk::ShaderStageFlagBits::eVertex : vk::ShaderStageFlagBits::eFragment,
@@ -796,6 +791,7 @@ void PipelineCache::compiler_thread(MemState &mem) {
 
         vk::Pipeline pipeline = compile_pipeline(request->type, request->render_pass, *request->vertex_program_gxm, *request->fragment_program_gxm, *request->get_record(), request->hints, mem);
         *request->pipeline = pipeline;
+        request->pipeline->notify_all();
 
         request->vertex_program_gxm->compile_threads_on.fetch_sub(1, std::memory_order_release);
         request->fragment_program_gxm->compile_threads_on.fetch_sub(1, std::memory_order_release);
@@ -965,24 +961,32 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     // and also add the primitive type
     key ^= static_cast<uint64_t>(type);
 
+    // Only check dependencies on cache misses. Dropping a vertex job leaves
+    // its output stale, and dropping its consumer hides the mesh.
+    const auto can_defer = [&] {
+        return consider_for_async
+            && !(vertex_program_gxm.program.get(mem)->program_flags & SCE_GXM_PROGRAM_FLAG_BUFFER_STORE)
+            && !reads_skinned_stream(record, context.skinned_streams);
+    };
+
     // can't use constexpr because of apple clang...
     const vk::Pipeline pipeline_compiling = std::bit_cast<vk::Pipeline, uint64_t>(~0ULL);
     // if the pipeline is in the pipeline cache, we can expect its creation time to be almost instantaneous
-    bool already_in_cache = false;
-
-    auto it = pipelines.find(key);
-    if (it != pipelines.end()) {
-        if (it->second != nullptr) {
-            if (it->second == pipeline_compiling)
-                // pipeline is still compiling
+    auto [it, inserted] = pipelines.try_emplace(key);
+    const bool already_in_cache = !inserted;
+    if (already_in_cache) {
+        const auto pipeline = it->second.load();
+        if (pipeline == pipeline_compiling) {
+            if (can_defer()) {
+                context.refresh_pipeline = true;
                 return nullptr;
-            else
-                return it->second;
+            }
+            // This draw needs an existing worker's result before it can proceed.
+            it->second.wait(pipeline_compiling);
+            return it->second.load();
         }
-        already_in_cache = true;
-    } else {
-        // the pipeline hash was not in the cache;
-        it = pipelines.insert({ key, pipeline_compiling }).first;
+        if (pipeline)
+            return pipeline;
     }
 
     // get the correct renderpass here
@@ -994,7 +998,8 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
     context.shader_hints.attributes = &vertex_program_gxm.attributes;
 
     // note: the flag can_use_deferred_compilation is not considered here because it causes way too many false positives
-    const bool compile_pipeline_async = !already_in_cache && consider_for_async && use_async_compilation;
+    std::unique_lock queue_lock(compile_queue_mutex);
+    const bool compile_pipeline_async = !already_in_cache && use_async_compilation && can_defer();
 
     if (compile_pipeline_async) {
         // create the pipeline compile request
@@ -1016,8 +1021,11 @@ vk::Pipeline PipelineCache::retrieve_pipeline(VKContext &context, SceGxmPrimitiv
 
         pipeline_compile_queue.enqueue(pipeline_compile_queue_token, request);
 
+        // An unchanged draw must look up the completed pipeline next time.
+        context.refresh_pipeline = true;
         return nullptr;
     } else {
+        queue_lock.unlock();
         // can't wait, compile it right now
         vk::Pipeline result = compile_pipeline(type, render_pass, vertex_program_gxm, fragment_program_gxm, record, context.shader_hints, mem);
 
@@ -1062,6 +1070,7 @@ vk::ShaderModule PipelineCache::precompile_shader(const Sha256Hash &hash, bool s
         std::lock_guard<std::mutex> guard(shaders_mutex);
         shaders[hash] = shader;
     }
+    shader_ready.notify_all();
 
     return shader;
 }

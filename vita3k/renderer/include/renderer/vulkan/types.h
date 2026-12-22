@@ -19,6 +19,7 @@
 
 #include <renderer/texture_cache.h>
 #include <renderer/types.h>
+#include <renderer/vulkan/vertex_job.h>
 #include <shader/uniform_block.h>
 #include <vkutil/objects.h>
 
@@ -241,8 +242,8 @@ struct VKContext : public renderer::Context {
     vk::DescriptorImageInfo vertex_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
     vk::DescriptorImageInfo fragment_textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
 
-    bool vertex_uniform_storage_allocated = false;
-    bool fragment_uniform_storage_allocated = false;
+    DrawUniformState draw_uniforms;
+    std::vector<GXMStreamInfo> skinned_streams;
 
     vk::Buffer vertex_stream_buffers[SCE_GXM_MAX_VERTEX_STREAMS];
     vk::DeviceSize vertex_stream_offsets[SCE_GXM_MAX_VERTEX_STREAMS] = {};
