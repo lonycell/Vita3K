@@ -22,8 +22,11 @@
 #include <vkutil/vkutil.h>
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -87,15 +90,18 @@ private:
 
     // only used when accessing the shaders map
     std::mutex shaders_mutex;
+    std::condition_variable shader_ready;
     // because of multithreading, we want the pointers to remain stable
     unordered_map_stable<Sha256Hash, vk::ShaderModule> shaders;
-    unordered_map_stable<uint64_t, vk::Pipeline> pipelines;
+    unordered_map_stable<uint64_t, std::atomic<vk::Pipeline>> pipelines;
 
     vk::PipelineShaderStageCreateInfo retrieve_shader(const SceGxmProgram *program, const Sha256Hash &hash, bool is_vertex, bool maskupdate, MemState &mem, const shader::Hints &hints, bool is_srgb = false);
     vk::PipelineVertexInputStateCreateInfo get_vertex_input_state(const SceGxmVertexProgram &vertex_program, MemState &mem);
 
     // queue containing request sent by the main thread to the compile threads
     PipelineCompileQueue pipeline_compile_queue;
+    // Serialize submissions with runtime changes to asynchronous compilation.
+    std::mutex compile_queue_mutex;
     moodycamel::ProducerToken pipeline_compile_queue_token;
     std::vector<std::thread> worker_threads;
 

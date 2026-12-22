@@ -29,6 +29,7 @@ add_library(
 	src/vulkan/surface_cache.cpp
 	src/vulkan/sync_state.cpp
 	src/vulkan/texture.cpp
+	src/vulkan/vertex_job.cpp
 
 	src/texture/cache.cpp
 	src/texture/format.cpp
@@ -78,4 +79,12 @@ endif()
 # Marshmallow Tracy linking
 if(TRACY_ENABLE_ON_CORE_COMPONENTS)
 	target_link_libraries(renderer PRIVATE tracy)
+endif()
+
+if(NOT ANDROID)
+	# Exercise guest vertex jobs without requiring a Vulkan device or the GUI.
+	add_executable(renderer-tests tests/vertex_job_tests.cpp src/vulkan/vertex_job.cpp)
+	target_include_directories(renderer-tests PRIVATE include ../shader/include)
+	target_link_libraries(renderer-tests PRIVATE features gxm mem googletest)
+	add_test(NAME renderer COMMAND renderer-tests)
 endif()

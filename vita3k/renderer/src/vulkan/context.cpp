@@ -555,6 +555,7 @@ void new_frame(VKContext &context) {
         context.state.surface_cache.clear_surfaces_changed();
     }
 
+    context.skinned_streams.clear();
     context.frame_timestamp++;
     context.state.current_frame_idx = context.frame_timestamp % MAX_FRAMES_RENDERING;
 
